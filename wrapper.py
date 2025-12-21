@@ -18,6 +18,7 @@ The wrapper:
 Environment variables:
 - MCP_WRAPPER_RESULT_TIMEOUT: Seconds to wait in job_result (default: 220)
 - MCP_WRAPPER_MAX_JOBS: Max jobs to keep in memory (default: 100)
+- MCP_WRAPPER_POOL_SIZE: Max upstream processes for parallelism (default: 2)
 """
 
 import asyncio
@@ -62,6 +63,7 @@ logger = logging.getLogger(__name__)
 
 RESULT_TIMEOUT = float(os.environ.get("MCP_WRAPPER_RESULT_TIMEOUT", "220"))
 MAX_JOBS = int(os.environ.get("MCP_WRAPPER_MAX_JOBS", "100"))
+POOL_SIZE = max(1, int(os.environ.get("MCP_WRAPPER_POOL_SIZE", "2")))
 PROCESS_TERMINATION_TIMEOUT = 2.0
 
 
@@ -260,8 +262,8 @@ async def stdio_client_with_process(
 # Fatal Error Handling
 # =============================================================================
 
-# Global reference to process for hard_exit
-_UPSTREAM_PROCESS: Optional[Process] = None
+# Global references to upstream processes for hard_exit
+_UPSTREAM_PROCESSES: set[Process] = set()
 
 
 def is_fatal_io(e: Exception) -> bool:
@@ -282,9 +284,9 @@ def hard_exit(msg: str, e: Exception) -> None:
     """Exit immediately on fatal errors. Kills upstream process first."""
     print(f"[FATAL] {msg}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
     
-    # Kill upstream process tree before exiting
-    if _UPSTREAM_PROCESS is not None:
-        _kill_process_tree_sync(_UPSTREAM_PROCESS)
+    # Kill upstream process trees before exiting
+    for proc in list(_UPSTREAM_PROCESSES):
+        _kill_process_tree_sync(proc)
     
     os._exit(1)
 
@@ -311,6 +313,7 @@ class Job:
     upstream_request_id: Optional[Any] = None
     cancel_requested: bool = False
     _task: Optional[asyncio.Task] = None
+    _worker: Optional["UpstreamClient"] = None
 
 
 def truncate_description(desc: str, max_len: int = 50) -> str:
@@ -330,6 +333,25 @@ def timestamp_to_iso(ts: Optional[float]) -> Optional[str]:
 
 
 JOBS: Dict[str, Job] = {}
+CONVERSATION_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_conversation_id(job: Job) -> Optional[str]:
+    if job.tool_name != "codex-reply":
+        return None
+    for key in ("conversation_id", "conversationId"):
+        value = job.arguments.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _get_conversation_lock(conversation_id: str) -> asyncio.Lock:
+    lock = CONVERSATION_LOCKS.get(conversation_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        CONVERSATION_LOCKS[conversation_id] = lock
+    return lock
 
 
 def cleanup_old_jobs() -> None:
@@ -386,8 +408,6 @@ class UpstreamClient:
         self._stdio_context = None
 
     async def connect(self) -> None:
-        global _UPSTREAM_PROCESS
-        
         if self._connected:
             return
         async with self._connect_lock:
@@ -402,7 +422,7 @@ class UpstreamClient:
             read_stream, write_stream, process = await self._stdio_context.__aenter__()
             
             self._process = process
-            _UPSTREAM_PROCESS = process  # Global ref for hard_exit
+            _UPSTREAM_PROCESSES.add(process)
 
             self._session = ClientSession(read_stream, write_stream)
             await self._session.__aenter__()
@@ -427,6 +447,9 @@ class UpstreamClient:
             except Exception as e:
                 logger.debug(f"Error closing stdio context: {e}")
             self._stdio_context = None
+
+        if self._process is not None:
+            _UPSTREAM_PROCESSES.discard(self._process)
         
         self._connected = False
 
@@ -508,7 +531,72 @@ class UpstreamClient:
         }
 
 
-UPSTREAM: Optional[UpstreamClient] = None
+class UpstreamPool:
+    def __init__(self, command: str, args: List[str], max_size: int) -> None:
+        self.command = command
+        self.args = args
+        self.max_size = max(1, max_size)
+        self._workers: List[UpstreamClient] = []
+        self._idle: asyncio.Queue[UpstreamClient] = asyncio.Queue()
+        self._init_lock = asyncio.Lock()
+        self._tools: Dict[str, Tool] = {}
+
+    async def _spawn_worker(self, add_idle: bool) -> UpstreamClient:
+        worker = UpstreamClient(self.command, self.args)
+        await worker.connect()
+        self._workers.append(worker)
+        if not self._tools:
+            self._tools = await worker.get_tools()
+        if add_idle:
+            self._idle.put_nowait(worker)
+        return worker
+
+    async def _ensure_ready(self) -> None:
+        if self._workers:
+            return
+        async with self._init_lock:
+            if self._workers:
+                return
+            await self._spawn_worker(add_idle=True)
+
+    async def get_tools(self) -> Dict[str, Tool]:
+        await self._ensure_ready()
+        return self._tools
+
+    async def acquire(self) -> UpstreamClient:
+        await self._ensure_ready()
+        try:
+            return self._idle.get_nowait()
+        except asyncio.QueueEmpty:
+            async with self._init_lock:
+                if len(self._workers) < self.max_size:
+                    return await self._spawn_worker(add_idle=False)
+            return await self._idle.get()
+
+    async def release(self, worker: UpstreamClient) -> None:
+        if worker in self._workers:
+            await self._idle.put(worker)
+
+    async def call_tool(self, job: "Job") -> Any:
+        worker = await self.acquire()
+        job._worker = worker
+        try:
+            return await worker.call_tool(job)
+        finally:
+            await self.release(worker)
+
+    async def close(self) -> None:
+        for worker in list(self._workers):
+            await worker.close()
+        self._workers.clear()
+        while not self._idle.empty():
+            try:
+                self._idle.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+
+UPSTREAM: Optional[UpstreamPool] = None
 
 
 # =============================================================================
@@ -521,7 +609,13 @@ async def execute_job(job: Job) -> None:
     job.started_at = time.time()
 
     try:
-        result = await UPSTREAM.call_tool(job)
+        conversation_id = _get_conversation_id(job)
+        if conversation_id:
+            lock = _get_conversation_lock(conversation_id)
+            async with lock:
+                result = await UPSTREAM.call_tool(job)
+        else:
+            result = await UPSTREAM.call_tool(job)
         
         if job.cancel_requested or job.state == "cancelled":
             return
@@ -721,8 +815,8 @@ async def call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
             else:
                 job.cancel_requested = True
                 
-                if job.upstream_request_id is not None:
-                    await UPSTREAM.send_cancel(
+                if job.upstream_request_id is not None and job._worker is not None:
+                    await job._worker.send_cancel(
                         job.upstream_request_id,
                         reason="Cancelled by user via wrapper"
                     )
@@ -774,10 +868,10 @@ async def main():
     command = sys.argv[1]
     args = sys.argv[2:]
 
-    UPSTREAM = UpstreamClient(command, args)
-    
+    UPSTREAM = UpstreamPool(command, args, POOL_SIZE)
+
     # Connect eagerly (avoids Claude Desktop 5s timeout on list_tools)
-    await UPSTREAM.connect()
+    await UPSTREAM.get_tools()
 
     try:
         async with stdio_server() as (read_stream, write_stream):
