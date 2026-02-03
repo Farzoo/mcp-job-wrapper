@@ -30,6 +30,7 @@ import os
 import signal
 import sys
 import time
+from unittest import result
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -495,34 +496,37 @@ class UpstreamClient:
             logger.debug(f"Cancel notification failed (non-fatal): {type(e).__name__}: {e}")
 
     def _normalize_result(self, result: Any) -> Dict[str, Any]:
-        content = getattr(result, "content", None)
-        if content is None:
-            return {"raw": str(result)}
+        # content = getattr(result, "content", None)
+        # if content is None:
+        #     return {"raw": str(result)}
 
-        blocks = []
-        text_parts = []
+        # blocks = []
+        # text_parts = []
 
-        for item in content:
-            item_type = getattr(item, "type", "unknown")
-            block: Dict[str, Any] = {"type": item_type}
+        # for item in content:
+        #     item_type = getattr(item, "type", "unknown")
+        #     block: Dict[str, Any] = {"type": item_type}
 
-            if hasattr(item, "text"):
-                text = item.text
-                block["text"] = text
-                if text:
-                    text_parts.append(str(text))
-            elif hasattr(item, "data"):
-                block["data"] = item.data
-            else:
-                block["repr"] = repr(item)
+        #     if hasattr(item, "text"):
+        #         text = item.text
+        #         block["text"] = text
+        #         if text:
+        #             text_parts.append(str(text))
+        #     elif hasattr(item, "data"):
+        #         block["data"] = item.data
+        #     else:
+        #         block["repr"] = repr(item)
 
-            blocks.append(block)
+        #     blocks.append(block)
 
-        return {
-            "content": blocks,
-            "text": "\n".join(text_parts),
-            "is_error": bool(getattr(result, "isError", False)),
-        }
+        # return {
+        #     "content": blocks,
+        #     "text": "\n".join(text_parts),
+        #     "is_error": bool(getattr(result, "isError", False)),
+        # }
+        if hasattr(result, "model_dump"):
+            return result.model_dump()
+        return result
 
 
 class UpstreamPool:
@@ -854,7 +858,7 @@ async def call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
 
             result = job_to_dict(job, include_result=(job.state == "completed"))
 
-    return [TextContent(type="text", text=json.dumps(result, indent=2, default=str))]
+    return [TextContent(type="text", text=json.dumps(result, indent=2, default=str, ensure_ascii=False))]
 
 
 # =============================================================================
@@ -863,6 +867,12 @@ async def call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
 
 async def main():
     global UPSTREAM
+
+    if sys.platform == "win32":
+        import io
+        sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding='utf-8', errors='replace')
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace', newline='\n')
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} <command> [args...]", file=sys.stderr)
